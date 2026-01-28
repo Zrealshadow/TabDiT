@@ -28,6 +28,7 @@ import time
 import torch
 import numpy as np
 from typing import Dict, List, Optional
+from typing_extensions import override
 from dataclasses import dataclass
 from abc import ABC, abstractmethod
 
@@ -65,7 +66,7 @@ class ImputationResult:
 # Imputation Methods - Unified Interface
 # =============================================================================
 
-class Imputer(ABC):
+class ImputerInterface(ABC):
     """Base class for all imputation methods."""
 
     @property
@@ -79,40 +80,45 @@ class Imputer(ABC):
         pass
 
 
-class MeanImputer(Imputer):
+class MeanImputer(ImputerInterface):
     name = "mean"
 
+    @override
     def impute(self, X_missing: np.ndarray) -> np.ndarray:
         return SimpleImputer(strategy='mean').fit_transform(X_missing)
 
 
-class MedianImputer(Imputer):
+class MedianImputer(ImputerInterface):
     name = "median"
 
+    @override
     def impute(self, X_missing: np.ndarray) -> np.ndarray:
         return SimpleImputer(strategy='median').fit_transform(X_missing)
 
 
-class ModeImputer(Imputer):
+class ModeImputer(ImputerInterface):
     name = "mode"
 
+    @override
     def impute(self, X_missing: np.ndarray) -> np.ndarray:
         return SimpleImputer(strategy='most_frequent').fit_transform(X_missing)
 
 
-class KNNImputer_(Imputer):
+class KNNImputer_(ImputerInterface):
     name = "knn"
 
     def __init__(self, n_neighbors: int = 5):
         self.n_neighbors = n_neighbors
 
+    @override
     def impute(self, X_missing: np.ndarray) -> np.ndarray:
         return KNNImputer(n_neighbors=self.n_neighbors).fit_transform(X_missing)
 
 
-class HotDeckImputer(Imputer):
+class HotDeckImputer(ImputerInterface):
     name = "hot_deck"
 
+    @override
     def impute(self, X_missing: np.ndarray) -> np.ndarray:
         import pandas as pd
         df = pd.DataFrame(X_missing)
@@ -124,30 +130,36 @@ class HotDeckImputer(Imputer):
         return X_imputed
 
 
-class DiffusionImputer(Imputer):
+class DiffusionImputer(ImputerInterface):
+    """Diffusion-based imputer using inference.Imputer internally."""
+
     name = "diffusion"
 
-    def __init__(self, model, num_timesteps: int, use_resampling: bool, device: str):
-        self.model = model
-        self.num_timesteps = num_timesteps
-        self.use_resampling = use_resampling
-        self.device = device
-
-    def impute(self, X_missing: np.ndarray) -> np.ndarray:
-        from inference import Imputer as DiffImputer, ImputationConfig
-
-        X_tensor = torch.from_numpy(X_missing).float().unsqueeze(0).to(self.device)
+    def __init__(
+        self,
+        model,
+        num_timesteps: int,
+        schedule: str,
+        use_resampling: bool,
+        device: str,
+    ):
+        from inference import Imputer as InferenceImputer, ImputationConfig
 
         config = ImputationConfig(
-            num_timesteps=self.num_timesteps,
-            use_resampling=self.use_resampling,
+            num_timesteps=num_timesteps,
+            schedule=schedule,
+            use_resampling=use_resampling,
             show_progress=False,
-            device=self.device,
+            device=device,
             normalize_data=True,
         )
-        imputer = DiffImputer(self.model, config)
-        X_imputed = imputer.impute(X_tensor)
+        self._imputer = InferenceImputer(model, config)
+        self.device = device
 
+    @override
+    def impute(self, X_missing: np.ndarray) -> np.ndarray:
+        X_tensor = torch.from_numpy(X_missing).float().unsqueeze(0).to(self.device)
+        X_imputed = self._imputer.impute(X_tensor)
         return X_imputed.squeeze(0).cpu().numpy()
 
 
@@ -230,7 +242,7 @@ def evaluate(X_true: np.ndarray, X_imputed: np.ndarray, mask: np.ndarray) -> Dic
     }
 
 
-def run_imputation(imputer: Imputer, table: TableData) -> ImputationResult:
+def run_imputation(imputer: ImputerInterface, table: TableData) -> ImputationResult:
     """Run a single imputer on a table."""
     X_missing = table.X_missing.numpy().copy()
 
@@ -278,8 +290,8 @@ def print_results(results_by_method: Dict[str, List[ImputationResult]]):
               f"{np.mean([r.time_seconds for r in results]):>10.4f}")
 
 
-def load_diffusion_model(checkpoint_path: str, device: str):
-    """Load trained diffusion model."""
+def load_diffusion_imputer(checkpoint_path: str, device: str, use_resampling: bool = False) -> DiffusionImputer:
+    """Load DiffusionImputer from checkpoint with aligned diffusion config."""
     from model.tabular_diffusion import TabularDiffusion, TabularDiffusionConfig
 
     checkpoint = torch.load(checkpoint_path, map_location=device, weights_only=False)
@@ -291,17 +303,22 @@ def load_diffusion_model(checkpoint_path: str, device: str):
         state_dict = checkpoint
         config = None
 
-    if config is not None:
-        if isinstance(config, dict):
-            config = TabularDiffusionConfig(**config)
-        model = TabularDiffusion(config)
-    else:
-        model = TabularDiffusion()
+    # Extract diffusion config from checkpoint
+    num_timesteps = config.diffusion.num_timesteps if config else 1000
+    schedule = config.diffusion.schedule if config else "cosine"
+    print(f"  Diffusion: num_timesteps={num_timesteps}, schedule={schedule}")
+
+
+
+    model_config = checkpoint.get("model_config", TabularDiffusionConfig())
+    print(model_config)
+    model = TabularDiffusion(model_config)
 
     model.load_state_dict(state_dict)
     model.to(device)
     model.eval()
-    return model
+
+    return DiffusionImputer(model, num_timesteps, schedule, use_resampling, device)
 
 
 def main():
@@ -315,14 +332,13 @@ def main():
                         help="Diffusion model checkpoint (required if 'diffusion' in methods)")
     parser.add_argument("--device", type=str,
                         default="cuda" if torch.cuda.is_available() else "cpu")
-    parser.add_argument("--num_timesteps", type=int, default=100,
-                        help="Diffusion timesteps")
     parser.add_argument("--use_resampling", action="store_true",
                         help="Use RePaint resampling for diffusion")
     parser.add_argument("--max_batches", type=int, default=None)
     parser.add_argument("--max_tables", type=int, default=None)
     args = parser.parse_args()
 
+    print_interval = 1
     # Load task config
     task_config = ImputationTaskConfig.load(args.task_config)
     print(f"Task: {task_config}")
@@ -332,13 +348,12 @@ def main():
     print(f"Loaded {len(tables)} tables")
 
     # Build imputers
-    imputers: List[Imputer] = []
+    imputers: List[ImputerInterface] = []
     for method in args.methods:
         if method == "diffusion":
             if args.checkpoint is None:
                 parser.error("--checkpoint required when using diffusion method")
-            model = load_diffusion_model(args.checkpoint, args.device)
-            imputers.append(DiffusionImputer(model, args.num_timesteps, args.use_resampling, args.device))
+            imputers.append(load_diffusion_imputer(args.checkpoint, args.device, args.use_resampling))
         elif method in BASELINE_IMPUTERS:
             imputers.append(BASELINE_IMPUTERS[method]())
         else:
@@ -354,7 +369,7 @@ def main():
             if result:
                 results_by_method[imputer.name].append(result)
 
-        if (i + 1) % 50 == 0 or i == len(tables) - 1:
+        if (i + 1) % print_interval == 0 or i == len(tables) - 1:
             print(f"  Processed {i + 1}/{len(tables)} tables")
 
     # Print results
