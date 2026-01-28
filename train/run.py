@@ -147,8 +147,6 @@ def build_model(args, config: TrainConfig):
         d_model=args.d_model,
         num_cls_tokens=args.num_cls_tokens,
         diffusion_blocks=args.diffusion_blocks,
-        max_features=config.data.max_features,
-        max_timesteps=config.diffusion.num_timesteps,
     )
 
     return TabularDiffusion(config=model_config)

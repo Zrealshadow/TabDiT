@@ -535,6 +535,7 @@ class Trainer:
             "global_step": self.global_step,
             "epoch": self.epoch,
             "config": self.config,
+            "model_config": self.model_unwrapped.config,  # TabularDiffusionConfig
         }
 
         if self.lr_scheduler is not None:
