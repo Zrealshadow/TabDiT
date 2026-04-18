@@ -40,6 +40,7 @@ class RowEncoderBlock(nn.Module):
         position_encoding: PositionEncoding = "subspace",
         max_seq_len: int = 512,
         rope_base: float = 100000.0,
+        elementwise_affine: bool = False,
     ):
         super().__init__()
         self.position_encoding = position_encoding
@@ -61,7 +62,7 @@ class RowEncoderBlock(nn.Module):
                 batch_first=True,
             )
 
-        self.norm1 = nn.LayerNorm(d_model)
+        self.norm1 = nn.LayerNorm(d_model, elementwise_affine=elementwise_affine)
 
         # Feed-forward
         self.ffn = nn.Sequential(
@@ -71,7 +72,7 @@ class RowEncoderBlock(nn.Module):
             nn.Linear(dim_feedforward, d_model),
             nn.Dropout(dropout),
         )
-        self.norm2 = nn.LayerNorm(d_model)
+        self.norm2 = nn.LayerNorm(d_model, elementwise_affine=elementwise_affine)
 
     def forward(
         self,
@@ -139,6 +140,7 @@ class RowEncoder(nn.Module):
         max_features: int = 500,
         position_encoding: PositionEncoding = "subspace",
         rope_base: float = 100000.0,
+        elementwise_affine: bool = False,
     ):
         super().__init__()
         self.d_model = d_model
@@ -169,12 +171,13 @@ class RowEncoder(nn.Module):
                 position_encoding=position_encoding,
                 max_seq_len=max_features + num_cls_tokens,
                 rope_base=rope_base,
+                elementwise_affine=elementwise_affine,
             )
             for _ in range(num_blocks)
         ])
 
         # Output normalization
-        self.out_norm = nn.LayerNorm(d_model)
+        self.out_norm = nn.LayerNorm(d_model, elementwise_affine=elementwise_affine)
 
     def forward(
         self,

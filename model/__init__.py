@@ -1,13 +1,13 @@
 """
 Tabular Diffusion Model
 
-A diffusion model for unconditional tabular data generation,
+A conditional diffusion model for tabular data generation,
 inspired by the TabICL architecture.
 """
 
 from .tabular_diffusion import (
-    TabularDiffusion,
     TabularDiffusionConfig,
+    ConditionalTabularDiffusion,
 )
 from .column_encoder import ColumnEncoder
 from .row_encoder import RowEncoder
@@ -15,9 +15,9 @@ from .diffusion_transformer import DiffusionTransformer
 from .decoder import Decoder
 
 __all__ = [
-    # Main models
-    "TabularDiffusion",
+    # Main model
     "TabularDiffusionConfig",
+    "ConditionalTabularDiffusion",
     # Encoders
     "ColumnEncoder",
     "RowEncoder",

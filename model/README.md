@@ -2,53 +2,57 @@
 
 ## Overview
 
-This module implements an unconditional diffusion model for tabular data generation. The architecture is inspired by TabICL but adapted for the diffusion paradigm.
+This module implements a conditional diffusion model for tabular data generation. The architecture is inspired by TabICL but adapted for the diffusion paradigm, with a set of clean reference rows `x_cond` threaded through the DiT via cross-attention (analogous to reference-image conditioning).
 
 ### Target
 
-Train a general unconditional diffusion model on tabular data:
-- **Input**: Noisy data `X` with shape `[B, N, C]` where:
+Train a conditional diffusion model on tabular data:
+- **Input**: Noisy data `X` with shape `[B, N, C]` and condition rows `x_cond` with shape `[B, R, C]` where:
   - `B` = batch size (typically 1)
-  - `N` = number of rows (samples)
+  - `N` = number of noisy rows
+  - `R` = number of clean condition rows
   - `C` = number of columns (features)
-- **Output**: Denoised version of `X` with shape `[B, N, C]`
-- **Training Data**: Synthetically generated using Structural Causal Models (SCM)
+- **Output**: Predicted noise on `X` with shape `[B, N, C]`
+- **Training Data**: Synthetically generated using Structural Causal Models (SCM); condition and noisy rows share the same SCM.
 
 ## Architecture
 
 ```
-Input: X_noisy [B, N, C] + timestep t
-         │
-         ▼
+Input: X_noisy [B, N, C] + timestep t          x_cond [B, R, C]
+         │                                           │
+         ▼                                           ▼
 ┌─────────────────────────────────────────────────────────────┐
-│  Stage 1: Column-wise Embedding (ColumnEncoder)             │
+│  Stage 1: Column-wise Embedding (ColumnEncoder, shared)     │
 │  ─────────────────────────────────────────────────────────  │
-│  • Linear projection: [B, N, C] → [B, C, N, D]              │
+│  • Linear projection: [B, *, C] → [B, C, *, D]              │
 │  • Set Transformer with inducing points (O(n) complexity)   │
 │  • Distribution-aware weights & biases                      │
-│  • Output: [B, N, C, D]                                     │
-└─────────────────────┬───────────────────────────────────────┘
-                      │
-                      ▼
+│  • Output: [B, N, C, D]  /  [B, R, C, D]                    │
+└─────────────────────┬────────────────────────┬──────────────┘
+                      │ noisy                  │ cond
+                      ▼                        ▼
 ┌─────────────────────────────────────────────────────────────┐
-│  Stage 2: Row-wise Interaction (RowEncoder)                 │
+│  Stage 2: Row-wise Interaction (RowEncoder, shared)         │
 │  ─────────────────────────────────────────────────────────  │
-│  • Prepend CLS tokens [B, N, K+C, D]                        │
+│  • Prepend CLS tokens [B, *, K+C, D]                        │
 │  • Transformer encoder + subspace position encoding         │
-│  • Extract CLS: [B, N, K, D] → flatten: [B, N, K*D]         │
-│  • Extract features: [B, N, C, D] (skip connection)         │
-└───────────┬─────────────────────────────────┬───────────────┘
-            │ CLS [B, N, K*D]                 │ skip [B, N, C, D]
-            ▼                                 │
-┌─────────────────────────────────────────┐   │
-│  Stage 3: Diffusion Transformer  (DiT)  │   │
-│  ─────────────────────────────────────  │   │
-│  • Add timestep embedding (adaLN-Zero)  │   │
-│  • Self-attention transformer           │   │
-│  • Output: [B, N, K*D]                  │   │
-└─────────────────────┬───────────────────┘   │
-                      │                       │
-                      ▼                       ▼
+│  • Extract CLS → flatten: [B, *, K*D]                       │
+│  • Extract features (skip, noisy only): [B, N, C, D]        │
+└─────┬────────────────────┬──────────────────┬───────────────┘
+      │ noisy_cls          │ skip             │ cond_cls
+      │ [B, N, K*D]        │ [B, N, C, D]     │ [B, R, K*D]
+      ▼                    │                  ▼
+┌──────────────────────────────────────────┐  │
+│  Stage 3: Diffusion Transformer  (DiT)   │  │
+│  ──────────────────────────────────────  │  │
+│  • adaLN-Zero timestep modulation        │  │
+│  • Cross-attention:                      │  │
+│      noisy_cls (Q) ← cond_cls (K, V)     │◀─┼── CFG: drop
+│  • Classifier-free guidance via null_cond│  │   cond → null
+│  • Output: [B, N, K*D]                   │  │
+└──────────────────────┬───────────────────┘  │
+                       │ context              │
+                       ▼                      ▼
 ┌─────────────────────────────────────────────────────────────┐
 │  Decoder: Feature Reconstruction                            │
 │  ─────────────────────────────────────────────────────────  │
@@ -165,18 +169,20 @@ class TabularDiffusionConfig:
     # Decoder
     decoder_blocks: int = 3
     decoder_heads: int = 4
+    decoder_elementwise_affine: bool = False
+    diffusion_elementwise_affine: bool = False
 
     # Limits
-    max_features: int = 200         # Maximum C
+    max_features: int = 50          # Maximum C
     max_timesteps: int = 1000       # Diffusion timesteps
 
     # General
     dim_feedforward_mult: int = 2   # FFN hidden dim = d_model * mult
     dropout: float = 0.0
 
-    # Architecture variants
-    use_simple_column_encoder: bool = False
-    use_simple_diffusion: bool = False
+    # Classifier-free guidance: probability of replacing x_cond
+    # with a learned null embedding during training
+    cond_drop_prob: float = 0.1
 ```
 
 **Note**: This model currently focuses on **numerical data only**. Categorical features should be converted to numerical values via preprocessing (e.g., label encoding, one-hot encoding) before being passed to the model.

@@ -34,6 +34,7 @@ class InducedSelfAttention(nn.Module):
         num_inducing: int = 128,
         dim_feedforward: int = 256,
         dropout: float = 0.0,
+        elementwise_affine: bool = False,
     ):
         super().__init__()
         self.d_model = d_model
@@ -51,7 +52,7 @@ class InducedSelfAttention(nn.Module):
             dropout=dropout,
             batch_first=True,
         )
-        self.norm1 = nn.LayerNorm(d_model)
+        self.norm1 = nn.LayerNorm(d_model, elementwise_affine=elementwise_affine)
 
         # Stage 2: Inputs attend to inducing points
         self.attn2 = nn.MultiheadAttention(
@@ -60,7 +61,7 @@ class InducedSelfAttention(nn.Module):
             dropout=dropout,
             batch_first=True,
         )
-        self.norm2 = nn.LayerNorm(d_model)
+        self.norm2 = nn.LayerNorm(d_model, elementwise_affine=elementwise_affine)
 
         # Feed-forward network
         self.ffn = nn.Sequential(
@@ -70,7 +71,7 @@ class InducedSelfAttention(nn.Module):
             nn.Linear(dim_feedforward, d_model),
             nn.Dropout(dropout),
         )
-        self.norm3 = nn.LayerNorm(d_model)
+        self.norm3 = nn.LayerNorm(d_model, elementwise_affine=elementwise_affine)
 
     def forward(
         self,
@@ -140,6 +141,7 @@ class SetTransformer(nn.Module):
         num_inducing: int = 128,
         dim_feedforward: int = 256,
         dropout: float = 0.0,
+        elementwise_affine: bool = False,
     ):
         super().__init__()
 
@@ -150,6 +152,7 @@ class SetTransformer(nn.Module):
                 num_inducing=num_inducing,
                 dim_feedforward=dim_feedforward,
                 dropout=dropout,
+                elementwise_affine=elementwise_affine,
             )
             for _ in range(num_blocks)
         ])

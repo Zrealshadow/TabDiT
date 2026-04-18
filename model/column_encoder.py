@@ -42,6 +42,7 @@ class ColumnEncoder(nn.Module):
         dim_feedforward: int = 256,
         dropout: float = 0.0,
         value_embedding: Optional[ValueEmbedding] = None,
+        elementwise_affine: bool = False,
     ):
         super().__init__()
         self.d_model = d_model
@@ -61,6 +62,7 @@ class ColumnEncoder(nn.Module):
             num_inducing=num_inducing,
             dim_feedforward=dim_feedforward,
             dropout=dropout,
+            elementwise_affine=elementwise_affine,
         )
 
     def forward(

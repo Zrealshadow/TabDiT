@@ -12,78 +12,6 @@ from typing import Optional
 from .components import TimestepEmbedder
 
 
-class DiTBlockAdditive(nn.Module):
-    """
-    DiT block with simple additive timestep conditioning.
-
-    Adds timestep embedding to input before each block, like DDPM.
-    More stable than adaLN (no multiplicative modulation).
-
-    Args:
-        d_model: Model dimension
-        num_heads: Number of attention heads
-        dim_feedforward: FFN hidden dimension
-        dropout: Dropout rate
-    """
-
-    def __init__(
-        self,
-        d_model: int = 512,
-        num_heads: int = 4,
-        dim_feedforward: int = 1024,
-        dropout: float = 0.0,
-    ):
-        super().__init__()
-
-        # Self-attention
-        self.self_attn = nn.MultiheadAttention(
-            embed_dim=d_model,
-            num_heads=num_heads,
-            dropout=dropout,
-            batch_first=True,
-        )
-        self.norm1 = nn.LayerNorm(d_model)
-
-        # Feed-forward
-        self.ffn = nn.Sequential(
-            nn.Linear(d_model, dim_feedforward),
-            nn.GELU(),
-            nn.Dropout(dropout),
-            nn.Linear(dim_feedforward, d_model),
-            nn.Dropout(dropout),
-        )
-        self.norm2 = nn.LayerNorm(d_model)
-
-    def forward(
-        self,
-        x: torch.Tensor,
-        t_embed: torch.Tensor,
-        attn_mask: Optional[torch.Tensor] = None,
-    ) -> torch.Tensor:
-        """
-        Args:
-            x: Input tensor [B, N, D]
-            t_embed: Timestep embedding [B, D]
-            attn_mask: Optional attention mask
-
-        Returns:
-            Output tensor [B, N, D]
-        """
-        # Add timestep embedding (simple additive conditioning)
-        x = x + t_embed.unsqueeze(1)  # [B, D] -> [B, 1, D]
-
-        # Self-attention
-        x_norm = self.norm1(x)
-        attn_out, _ = self.self_attn(x_norm, x_norm, x_norm, attn_mask=attn_mask)
-        x = x + attn_out
-
-        # FFN
-        x_norm = self.norm2(x)
-        x = x + self.ffn(x_norm)
-
-        return x
-
-
 class DiTBlockWithAdaLNZero(nn.Module):
     """
     DiT block with Adaptive Layer Normalization Zero (adaLN-Zero).
@@ -91,9 +19,6 @@ class DiTBlockWithAdaLNZero(nn.Module):
     Uses timestep-conditioned modulation parameters (scale, shift, gate)
     to adaptively normalize activations. The "Zero" refers to initializing
     gates to zero so the block initially acts as identity.
-
-    WARNING: This can cause NaN during training due to unbounded multiplicative
-    modulation. Consider using DiTBlockAdditive for stability.
 
     Reference: "Scalable Diffusion Models with Transformers" (DiT paper)
 
@@ -113,7 +38,6 @@ class DiTBlockWithAdaLNZero(nn.Module):
     ):
         super().__init__()
 
-        # Self-attention
         self.self_attn = nn.MultiheadAttention(
             embed_dim=d_model,
             num_heads=num_heads,
@@ -122,7 +46,6 @@ class DiTBlockWithAdaLNZero(nn.Module):
         )
         self.norm1 = nn.LayerNorm(d_model, elementwise_affine=False, eps=1e-6)
 
-        # Feed-forward
         self.ffn = nn.Sequential(
             nn.Linear(d_model, dim_feedforward),
             nn.GELU(),
@@ -132,15 +55,14 @@ class DiTBlockWithAdaLNZero(nn.Module):
         )
         self.norm2 = nn.LayerNorm(d_model, elementwise_affine=False, eps=1e-6)
 
-        # Adaptive LayerNorm for timestep conditioning (DiT-style)
-        # Outputs: [shift_msa, scale_msa, gate_msa, shift_ffn, scale_ffn, gate_ffn]
+        # Adaptive LayerNorm modulation from timestep:
+        # [shift_msa, scale_msa, gate_msa, shift_ffn, scale_ffn, gate_ffn]
         self.adaLN_modulation = nn.Sequential(
             nn.SiLU(),
             nn.Linear(d_model, 6 * d_model),
         )
 
-        # Zero initialization for gates (adaLN-Zero)
-        # This makes the block act as identity at initialization
+        # adaLN-Zero: gates start at zero → block initially acts as identity
         nn.init.zeros_(self.adaLN_modulation[1].weight)
         nn.init.zeros_(self.adaLN_modulation[1].bias)
 
@@ -152,20 +74,18 @@ class DiTBlockWithAdaLNZero(nn.Module):
     ) -> torch.Tensor:
         """
         Args:
-            x: Input tensor [B, N, D]
+            x: Input tensor [B, L, D]
             t_embed: Timestep embedding [B, D]
-            attn_mask: Optional attention mask
+            attn_mask: Optional attention mask (2D [L, L] or 3D [B*heads, L, L])
 
         Returns:
-            Output tensor [B, N, D]
+            Output tensor [B, L, D]
         """
-        # Compute adaptive LayerNorm parameters from timestep
-        # [B, D] -> [B, 6*D] -> 6 x [B, 1, D]
         modulation = self.adaLN_modulation(t_embed)
         shift_msa, scale_msa, gate_msa, shift_ffn, scale_ffn, gate_ffn = \
             modulation.chunk(6, dim=-1)
 
-        # Expand for broadcasting: [B, D] -> [B, 1, D]
+        # [B, D] -> [B, 1, D] for broadcasting over sequence
         shift_msa = shift_msa.unsqueeze(1)
         scale_msa = scale_msa.unsqueeze(1)
         gate_msa = gate_msa.unsqueeze(1)
@@ -187,12 +107,106 @@ class DiTBlockWithAdaLNZero(nn.Module):
         return x
 
 
+class DiTBlockCrossOnly(nn.Module):
+    """
+    DiT block with cross-attention only (no self-attention over noisy rows).
+
+    Q = noisy [B, N, D], K = V = cond [B, R, D]. Each noisy row denoises
+    independently given cond. Per-block attention cost is O(N*R) instead of
+    O((N+R)^2).
+
+    Uses adaLN-Zero on the noisy query stream; cond is layer-normed but not
+    modulated (it is time-independent ground truth).
+
+    Args:
+        d_model: Model dimension
+        num_heads: Number of attention heads
+        dim_feedforward: FFN hidden dimension
+        dropout: Dropout rate
+    """
+
+    def __init__(
+        self,
+        d_model: int = 512,
+        num_heads: int = 4,
+        dim_feedforward: int = 1024,
+        dropout: float = 0.0,
+    ):
+        super().__init__()
+
+        self.cross_attn = nn.MultiheadAttention(
+            embed_dim=d_model,
+            num_heads=num_heads,
+            dropout=dropout,
+            batch_first=True,
+        )
+        self.norm_q = nn.LayerNorm(d_model, elementwise_affine=False, eps=1e-6)
+        self.norm_kv = nn.LayerNorm(d_model, eps=1e-6)
+
+        self.ffn = nn.Sequential(
+            nn.Linear(d_model, dim_feedforward),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(dim_feedforward, d_model),
+            nn.Dropout(dropout),
+        )
+        self.norm2 = nn.LayerNorm(d_model, elementwise_affine=False, eps=1e-6)
+
+        # [shift_ca, scale_ca, gate_ca, shift_ffn, scale_ffn, gate_ffn]
+        self.adaLN_modulation = nn.Sequential(
+            nn.SiLU(),
+            nn.Linear(d_model, 6 * d_model),
+        )
+        nn.init.zeros_(self.adaLN_modulation[1].weight)
+        nn.init.zeros_(self.adaLN_modulation[1].bias)
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        cond: torch.Tensor,
+        t_embed: torch.Tensor,
+    ) -> torch.Tensor:
+        """
+        Args:
+            x: Noisy tokens [B, N, D]
+            cond: Condition tokens [B, R, D]
+            t_embed: Timestep embedding [B, D]
+
+        Returns:
+            Updated noisy tokens [B, N, D]
+        """
+        modulation = self.adaLN_modulation(t_embed)
+        shift_ca, scale_ca, gate_ca, shift_ffn, scale_ffn, gate_ffn = \
+            modulation.chunk(6, dim=-1)
+
+        shift_ca = shift_ca.unsqueeze(1)
+        scale_ca = scale_ca.unsqueeze(1)
+        gate_ca = gate_ca.unsqueeze(1)
+        shift_ffn = shift_ffn.unsqueeze(1)
+        scale_ffn = scale_ffn.unsqueeze(1)
+        gate_ffn = gate_ffn.unsqueeze(1)
+
+        q_norm = self.norm_q(x)
+        q_norm = q_norm * (1 + scale_ca) + shift_ca
+        kv_norm = self.norm_kv(cond)
+        attn_out, _ = self.cross_attn(q_norm, kv_norm, kv_norm)
+        x = x + gate_ca * attn_out
+
+        x_norm = self.norm2(x)
+        x_norm = x_norm * (1 + scale_ffn) + shift_ffn
+        x = x + gate_ffn * self.ffn(x_norm)
+
+        return x
+
+
 class DiffusionTransformer(nn.Module):
     """
-    Diffusion Transformer for tabular data.
+    Cross-attention diffusion transformer with adaLN-Zero conditioning.
 
-    Processes CLS representations with simple additive timestep conditioning.
-    Each block adds timestep embedding to input before attention/FFN.
+    Each noisy row denoises independently given cond via cross-attention
+    (Q = noisy, K = V = cond) in every block. Per-block attention cost is
+    O(N*R) — linear in N, suitable for scaling to large row sets. Requires
+    cond at every forward (no unconditional path).
 
     Args:
         d_model: Model dimension (K * d_feature for CLS)
@@ -201,6 +215,8 @@ class DiffusionTransformer(nn.Module):
         dim_feedforward: FFN hidden dimension
         dropout: Dropout rate
         max_timesteps: Maximum diffusion timesteps
+        elementwise_affine: Applied to the final output LayerNorm only
+            (adaLN blocks always use unaffine internal LayerNorms).
     """
 
     def __init__(
@@ -211,19 +227,18 @@ class DiffusionTransformer(nn.Module):
         dim_feedforward: int = 1024,
         dropout: float = 0.0,
         max_timesteps: int = 1000,
+        elementwise_affine: bool = False,
     ):
         super().__init__()
         self.d_model = d_model
 
-        # Timestep embedding
         self.timestep_embedder = TimestepEmbedder(
             d_out=d_model,
             max_timesteps=max_timesteps,
         )
 
-        # Transformer blocks with additive conditioning
         self.blocks = nn.ModuleList([
-            DiTBlockAdditive(
+            DiTBlockCrossOnly(
                 d_model=d_model,
                 num_heads=num_heads,
                 dim_feedforward=dim_feedforward,
@@ -232,29 +247,31 @@ class DiffusionTransformer(nn.Module):
             for _ in range(num_blocks)
         ])
 
-        # Final layer normalization
-        self.out_norm = nn.LayerNorm(d_model)
+        self.out_norm = nn.LayerNorm(d_model, elementwise_affine=elementwise_affine)
 
     def forward(
         self,
         x: torch.Tensor,
         t: torch.Tensor,
-        attn_mask: Optional[torch.Tensor] = None,
+        cond: torch.Tensor,
     ) -> torch.Tensor:
         """
         Args:
-            x: CLS representations [B, N, D]
+            x: Noisy CLS representations [B, N, D]
             t: Timesteps [B]
-            attn_mask: Optional attention mask
+            cond: Condition CLS representations [B, R, D] (required)
 
         Returns:
-            Processed representations [B, N, D]
+            Processed noisy representations [B, N, D]
         """
-        # Get timestep embeddings
-        t_embed = self.timestep_embedder(t)  # [B, D]
+        if cond is None:
+            raise ValueError(
+                "DiffusionTransformer requires cond; there is no unconditional path."
+            )
 
-        # Process through transformer blocks
+        t_embed = self.timestep_embedder(t)              # [B, D]
+
         for block in self.blocks:
-            x = block(x, t_embed, attn_mask)
+            x = block(x, cond, t_embed)
 
         return self.out_norm(x)

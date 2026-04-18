@@ -1,8 +1,8 @@
 """
-RePaint Sampler for Conditional Generation.
+RePaint Sampler for Conditional Diffusion.
 
-Implements the RePaint algorithm (CVPR 2022) for using unconditional
-diffusion models for inpainting/conditional generation.
+Implements the RePaint algorithm (CVPR 2022) for inpainting/conditional
+generation on top of ConditionalTabularDiffusion.
 
 Key techniques:
 1. Conditioning: At each denoising step, blend noisy ground truth into known regions
@@ -43,14 +43,18 @@ class RePaintConfig:
     show_progress: bool = True
 
 
-class RePaintSampler:
+class ConditionalRePaintSampler:
     """
-    RePaint sampler for conditional generation using unconditional diffusion models.
+    RePaint sampler for ConditionalTabularDiffusion.
 
-    The sampler performs inpainting by:
+    The model forward signature is (x_t, t, x_cond): the condition tensor
+    x_cond (clean reference rows [B, R, C]) is fixed for a given sample()
+    call and threaded into every denoising step. The sampler performs
+    inpainting by:
+
     1. At each timestep t, adding t-level noise to known values
     2. Blending noisy known values with generated unknown values
-    3. Denoising with the model
+    3. Denoising with the conditional model
     4. Optionally resampling (jumping forward and denoising again)
 
     Args:
@@ -91,74 +95,10 @@ class RePaintSampler:
         t: Tensor,
         noise: Optional[Tensor] = None,
     ) -> Tensor:
-        """
-        Add t-level noise to known values.
-
-        x_t^known = sqrt(alpha_bar_t) * x_known + sqrt(1 - alpha_bar_t) * noise
-
-        Args:
-            x_known: Clean known values [B, N, C]
-            t: Timesteps [B]
-            noise: Optional pre-sampled noise
-
-        Returns:
-            Noisy known values at timestep t
-        """
+        """Add t-level noise to known values via the scheduler."""
         if noise is None:
             noise = torch.randn_like(x_known)
-
         return self.scheduler.add_noise(x_known, noise, t)
-
-    def _denoise_step(
-        self,
-        model: nn.Module,
-        x_t: Tensor,
-        x_known: Tensor,
-        mask: Tensor,
-        t: int,
-        generator: Optional[torch.Generator] = None,
-    ) -> Tensor:
-        """
-        Single denoising step with conditioning.
-
-        1. Add t-level noise to known values
-        2. Blend: x_t_input = mask * x_t_known + (1-mask) * x_t
-        3. Denoise with model
-        4. Return x_{t-1}
-
-        Args:
-            model: Denoising model
-            x_t: Current noisy sample [B, N, C]
-            x_known: Clean known values [B, N, C]
-            mask: Binary mask (1=known, 0=unknown) [B, N, C]
-            t: Current timestep (scalar)
-            generator: Optional random generator
-
-        Returns:
-            x_{t-1}: Denoised sample
-        """
-        batch_size = x_t.shape[0]
-        device = x_t.device
-
-        # Create timestep tensor
-        t_tensor = torch.full((batch_size,), t, device=device, dtype=torch.long)
-
-        # Add t-level noise to known values
-        noise_known = torch.randn(x_known.shape, generator=generator, device=device, dtype=x_known.dtype)
-        x_t_known = self._add_noise_to_known(x_known, t_tensor, noise_known)
-
-        # Blend known and unknown regions
-        # x_t_input = mask * x_t_known + (1 - mask) * x_t
-        x_t_input = mask * x_t_known + (1.0 - mask) * x_t
-
-        # Get model prediction (noise)
-        with torch.no_grad():
-            noise_pred = model(x_t_input, t_tensor)
-
-        # Take denoising step using scheduler
-        x_t_minus_1 = self.scheduler.step(noise_pred, t_tensor, x_t_input, generator=generator)
-
-        return x_t_minus_1
 
     def _resample_step(
         self,
@@ -167,33 +107,42 @@ class RePaintSampler:
         t_to: int,
         generator: Optional[torch.Generator] = None,
     ) -> Tensor:
-        """
-        Resample step: add noise to jump forward.
-
-        x_t = sqrt(1 - beta_t) * x_{t-1} + sqrt(beta_t) * noise
-
-        Args:
-            x_t: Current sample [B, N, C]
-            t_from: Source timestep
-            t_to: Target timestep (t_to > t_from)
-            generator: Optional random generator
-
-        Returns:
-            x_t at target timestep
-        """
+        """Resample step: add noise to jump forward from t_from to t_to (> t_from)."""
         device = x_t.device
 
-        # Add noise step by step
         x = x_t
         for t in range(t_from + 1, t_to + 1):
-            # Get beta_t
             beta_t = self.scheduler.betas[t]
-
-            # x_t = sqrt(1 - beta_t) * x_{t-1} + sqrt(beta_t) * noise
             noise = torch.randn(x.shape, generator=generator, device=device, dtype=x.dtype)
             x = torch.sqrt(1.0 - beta_t) * x + torch.sqrt(beta_t) * noise
 
         return x
+
+    def _denoise_step_cond(
+        self,
+        model: nn.Module,
+        x_t: Tensor,
+        x_known: Tensor,
+        mask: Tensor,
+        x_cond: Optional[Tensor],
+        t: int,
+        generator: Optional[torch.Generator] = None,
+    ) -> Tensor:
+        batch_size = x_t.shape[0]
+        device = x_t.device
+
+        t_tensor = torch.full((batch_size,), t, device=device, dtype=torch.long)
+
+        noise_known = torch.randn(x_known.shape, generator=generator, device=device, dtype=x_known.dtype)
+        x_t_known = self._add_noise_to_known(x_known, t_tensor, noise_known)
+
+        x_t_input = mask * x_t_known + (1.0 - mask) * x_t
+
+        with torch.no_grad():
+            noise_pred = model(x_t_input, t_tensor, x_cond)
+
+        x_t_minus_1 = self.scheduler.step(noise_pred, t_tensor, x_t_input, generator=generator)
+        return x_t_minus_1
 
     @torch.no_grad()
     def sample(
@@ -201,18 +150,20 @@ class RePaintSampler:
         model: nn.Module,
         x_known: Tensor,
         mask: Tensor,
+        x_cond: Optional[Tensor] = None,
         generator: Optional[torch.Generator] = None,
         callback: Optional[Callable[[int, Tensor], None]] = None,
     ) -> Tensor:
         """
-        RePaint sampling for conditional generation.
+        Conditional RePaint sampling.
 
         Args:
-            model: Trained denoising model that takes (x_t, t) -> noise prediction
+            model: ConditionalTabularDiffusion, forward(x_t, t, x_cond)
             x_known: Known values (0 where unknown) [B, N, C]
             mask: Binary mask (1=known, 0=unknown) [B, N, C]
-            generator: Optional random generator for reproducibility
-            callback: Optional callback(step, x_t) called at each step
+            x_cond: Clean reference rows [B, R, C], or None for null condition
+            generator: Optional random generator
+            callback: Optional callback(step, x_t)
 
         Returns:
             x_0: Final sample with unknown regions filled [B, N, C]
@@ -220,28 +171,23 @@ class RePaintSampler:
         device = x_known.device
         shape = x_known.shape
 
-        # Initialize from pure noise
         x_t = torch.randn(shape, generator=generator, device=device, dtype=x_known.dtype)
 
-        # Get schedule
         schedule = self._get_schedule()
-
-        # Progress bar
-        pbar = tqdm(schedule, desc="RePaint sampling", disable=not self.config.show_progress)
+        pbar = tqdm(schedule, desc="RePaint(cond) sampling", disable=not self.config.show_progress)
 
         for t_prev, t_cur in pbar:
             if t_cur < t_prev:
-                # Denoise step: t_prev -> t_cur
-                x_t = self._denoise_step(
+                x_t = self._denoise_step_cond(
                     model=model,
                     x_t=x_t,
                     x_known=x_known,
                     mask=mask,
+                    x_cond=x_cond,
                     t=t_prev,
                     generator=generator,
                 )
             else:
-                # Resample step: t_prev -> t_cur (jump forward)
                 x_t = self._resample_step(
                     x_t=x_t,
                     t_from=t_prev,
@@ -252,10 +198,7 @@ class RePaintSampler:
             if callback is not None:
                 callback(t_cur, x_t)
 
-        # Final output: blend known values with generated unknown values
-        # This ensures known regions are exactly preserved
         x_0 = mask * x_known + (1.0 - mask) * x_t
-
         return x_0
 
     @torch.no_grad()
@@ -264,44 +207,28 @@ class RePaintSampler:
         model: nn.Module,
         x_known: Tensor,
         mask: Tensor,
+        x_cond: Optional[Tensor] = None,
         generator: Optional[torch.Generator] = None,
     ) -> Tensor:
-        """
-        Simplified RePaint sampling without resampling.
-
-        Faster but may produce less harmonious results.
-
-        Args:
-            model: Trained denoising model
-            x_known: Known values [B, N, C]
-            mask: Binary mask [B, N, C]
-            generator: Optional random generator
-
-        Returns:
-            x_0: Final sample
-        """
         device = x_known.device
         shape = x_known.shape
 
-        # Initialize from pure noise
         x_t = torch.randn(shape, generator=generator, device=device, dtype=x_known.dtype)
 
-        # Simple reverse diffusion with conditioning
         for t in tqdm(
             reversed(range(self.num_timesteps)),
-            desc="Sampling",
+            desc="Sampling(cond)",
             disable=not self.config.show_progress,
         ):
-            x_t = self._denoise_step(
+            x_t = self._denoise_step_cond(
                 model=model,
                 x_t=x_t,
                 x_known=x_known,
                 mask=mask,
+                x_cond=x_cond,
                 t=t,
                 generator=generator,
             )
 
-        # Final blend
         x_0 = mask * x_known + (1.0 - mask) * x_t
-
         return x_0

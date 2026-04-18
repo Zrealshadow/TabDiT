@@ -16,10 +16,10 @@ Usage:
         --task_config tasks/configs/mcar_20.json \
         --methods mean median knn
 
-    # Run evaluation with diffusion model
+    # Run evaluation with conditional diffusion model
     uv run python scripts/eval_imputation.py \
         --task_config tasks/configs/mcar_20.json \
-        --methods mean knn diffusion \
+        --methods mean knn diffusion_cond \
         --checkpoint outputs/checkpoint.pt
 """
 
@@ -130,10 +130,10 @@ class HotDeckImputer(ImputerInterface):
         return X_imputed
 
 
-class DiffusionImputer(ImputerInterface):
-    """Diffusion-based imputer using inference.Imputer internally."""
+class ConditionalDiffusionImputer(ImputerInterface):
+    """Conditional diffusion imputer using inference.ConditionalImputer."""
 
-    name = "diffusion"
+    name = "diffusion_cond"
 
     def __init__(
         self,
@@ -142,8 +142,9 @@ class DiffusionImputer(ImputerInterface):
         schedule: str,
         use_resampling: bool,
         device: str,
+        max_cond_rows: Optional[int] = None,
     ):
-        from inference import Imputer as InferenceImputer, ImputationConfig
+        from inference import ConditionalImputer, ImputationConfig
 
         config = ImputationConfig(
             num_timesteps=num_timesteps,
@@ -153,7 +154,7 @@ class DiffusionImputer(ImputerInterface):
             device=device,
             normalize_data=True,
         )
-        self._imputer = InferenceImputer(model, config)
+        self._imputer = ConditionalImputer(model, config, max_cond_rows=max_cond_rows)
         self.device = device
 
     @override
@@ -290,9 +291,14 @@ def print_results(results_by_method: Dict[str, List[ImputationResult]]):
               f"{np.mean([r.time_seconds for r in results]):>10.4f}")
 
 
-def load_diffusion_imputer(checkpoint_path: str, device: str, use_resampling: bool = False) -> DiffusionImputer:
-    """Load DiffusionImputer from checkpoint with aligned diffusion config."""
-    from model.tabular_diffusion import TabularDiffusion, TabularDiffusionConfig
+def load_conditional_diffusion_imputer(
+    checkpoint_path: str,
+    device: str,
+    use_resampling: bool = False,
+    max_cond_rows: Optional[int] = None,
+) -> ConditionalDiffusionImputer:
+    """Load ConditionalDiffusionImputer from a conditional-model checkpoint."""
+    from model.tabular_diffusion import ConditionalTabularDiffusion, TabularDiffusionConfig
 
     checkpoint = torch.load(checkpoint_path, map_location=device, weights_only=False)
 
@@ -303,22 +309,22 @@ def load_diffusion_imputer(checkpoint_path: str, device: str, use_resampling: bo
         state_dict = checkpoint
         config = None
 
-    # Extract diffusion config from checkpoint
     num_timesteps = config.diffusion.num_timesteps if config else 1000
     schedule = config.diffusion.schedule if config else "cosine"
     print(f"  Diffusion: num_timesteps={num_timesteps}, schedule={schedule}")
 
-
-
     model_config = checkpoint.get("model_config", TabularDiffusionConfig())
     print(model_config)
-    model = TabularDiffusion(model_config)
+    model = ConditionalTabularDiffusion(model_config)
 
     model.load_state_dict(state_dict)
     model.to(device)
     model.eval()
 
-    return DiffusionImputer(model, num_timesteps, schedule, use_resampling, device)
+    return ConditionalDiffusionImputer(
+        model, num_timesteps, schedule, use_resampling, device,
+        max_cond_rows=max_cond_rows,
+    )
 
 
 def main():
@@ -327,18 +333,20 @@ def main():
                         help="Path to task config JSON file")
     parser.add_argument("--methods", type=str, nargs="+",
                         default=["mean", "median", "knn"],
-                        help="Methods to evaluate: mean, median, mode, knn, hot_deck, diffusion")
+                        help="Methods to evaluate: mean, median, mode, knn, hot_deck, diffusion_cond")
     parser.add_argument("--checkpoint", type=str, default=None,
-                        help="Diffusion model checkpoint (required if 'diffusion' in methods)")
+                        help="Diffusion model checkpoint (required if 'diffusion_cond' in methods)")
     parser.add_argument("--device", type=str,
                         default="cuda" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--use_resampling", action="store_true",
                         help="Use RePaint resampling for diffusion")
+    parser.add_argument("--max_cond_rows", type=int, default=None,
+                        help="Cap on clean rows used as condition (diffusion_cond only)")
     parser.add_argument("--max_batches", type=int, default=None)
     parser.add_argument("--max_tables", type=int, default=None)
     args = parser.parse_args()
 
-    print_interval = 1
+    print_interval = 50
     # Load task config
     task_config = ImputationTaskConfig.load(args.task_config)
     print(f"Task: {task_config}")
@@ -350,10 +358,13 @@ def main():
     # Build imputers
     imputers: List[ImputerInterface] = []
     for method in args.methods:
-        if method == "diffusion":
+        if method == "diffusion_cond":
             if args.checkpoint is None:
-                parser.error("--checkpoint required when using diffusion method")
-            imputers.append(load_diffusion_imputer(args.checkpoint, args.device, args.use_resampling))
+                parser.error("--checkpoint required when using diffusion_cond method")
+            imputers.append(load_conditional_diffusion_imputer(
+                args.checkpoint, args.device, args.use_resampling,
+                max_cond_rows=args.max_cond_rows,
+            ))
         elif method in BASELINE_IMPUTERS:
             imputers.append(BASELINE_IMPUTERS[method]())
         else:

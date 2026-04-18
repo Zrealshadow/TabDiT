@@ -24,7 +24,7 @@ class DataConfig:
     max_features: int = 50
 
     # Sequence length settings
-    min_seq_len: Optional[int] = 256
+    min_seq_len: Optional[int] = 512
     max_seq_len: int = 512
     log_seq_len: bool = False
     seq_len_per_gp: bool = False
@@ -60,10 +60,10 @@ class DiffusionConfig:
 
     # Sampling
     clip_sample: bool = True
-    clip_sample_range: float = 1.0
+    clip_sample_range: float = 3.0
 
     # DDIM settings
-    use_ddim: bool = False
+    use_ddim: bool = True
     num_inference_steps: int = 50
     ddim_eta: float = 0.0
 
@@ -103,9 +103,9 @@ class TrainConfig:
 
     # Training steps
     max_steps: int = 100000
-    eval_every: int = 500
-    save_every: int = 500
-    log_every: int = 50
+    eval_every: int = 200
+    save_every: int = 200
+    log_every: int = 20
 
     # Batch settings
     micro_batch_size: int = 64  # Actual batch size per forward pass
@@ -114,7 +114,7 @@ class TrainConfig:
     # Checkpointing
     output_dir: str = "./outputs"
     resume_from: Optional[str] = None
-    save_total_limit: int = 3
+    save_total_limit: int = 1
 
     # Logging
     project_name: str = "tabular-diffusion"
@@ -135,6 +135,7 @@ class TrainConfig:
     data: DataConfig = field(default_factory=DataConfig)
     diffusion: DiffusionConfig = field(default_factory=DiffusionConfig)
     optim: OptimConfig = field(default_factory=OptimConfig)
+
 
 
 def get_default_config() -> TrainConfig:
